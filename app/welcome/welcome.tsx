@@ -1,89 +1,449 @@
-import logoDark from "./logo-dark.svg";
-import logoLight from "./logo-light.svg";
+import { useCallback, useEffect, useState } from "react";
+import { BrowserProvider, formatEther } from "ethers";
+import { shortenAddress, isMetaMaskInstalled } from '../utils'
 
-export function Welcome() {
-  return (
-    <main className="flex items-center justify-center pt-16 pb-4">
-      <div className="flex-1 flex flex-col items-center gap-16 min-h-0">
-        <header className="flex flex-col items-center gap-9">
-          <div className="w-[500px] max-w-[100vw] p-4">
-            <img
-              src={logoLight}
-              alt="React Router"
-              className="block w-full dark:hidden"
-            />
-            <img
-              src={logoDark}
-              alt="React Router"
-              className="hidden w-full dark:block"
-            />
+const SEPOLIA_CHAIN_ID = "0xaa36a7"; // 11155111 in hex
+
+type ConnectionStatus = "not-connected" | "connecting" | "connected" | "error";
+
+interface WalletState {
+  status: ConnectionStatus;
+  address: string | null;
+  balance: string | null;
+  chainId: string | null;
+  networkName: string | null;
+  error: string | null;
+}
+
+const initialState: WalletState = {
+  status: "not-connected",
+  address: null,
+  balance: null,
+  chainId: null,
+  networkName: null,
+  error: null,
+};
+
+const Welcome = () => {
+  const [wallet, setWallet] = useState<WalletState>(initialState);
+  const [isWrongNetwork, setIsWrongNetwork] = useState(false);
+  const [isMounted, setIsMounted] = useState(false);
+  const [hasMetaMask, setHasMetaMask] = useState(false);
+
+  useEffect(() => {
+    setIsMounted(true);
+    setHasMetaMask(isMetaMaskInstalled());
+  }, []);
+
+  const checkNetwork = useCallback(async (): Promise<boolean> => {
+    if (!isMetaMaskInstalled()) return false;
+    
+    try {
+      const chainId = await window.ethereum!.request({ method: "eth_chainId" });
+      const isSepolia = chainId === SEPOLIA_CHAIN_ID;
+      setIsWrongNetwork(!isSepolia);
+      return isSepolia;
+    } catch {
+      return false;
+    }
+  }, []);
+
+  // Get ETH balance
+  const getBalance = useCallback(async (address: string): Promise<string | null> => {
+    if (!isMetaMaskInstalled()) return null;
+    
+    try {
+      const provider = new BrowserProvider(window.ethereum!);
+      const balance = await provider.getBalance(address);
+      return formatEther(balance);
+    } catch {
+      return null;
+    }
+  }, []);
+
+  // Get network name from chain ID
+  const getNetworkName = (chainId: string): string => {
+    const networks: Record<string, string> = {
+      "0x1": "Ethereum Mainnet",
+      "0xaa36a7": "Sepolia",
+      "0x89": "Polygon",
+      "0xa4b1": "Arbitrum",
+      "0x2105": "Base",
+      "0xa": "Optimism",
+      "0x38": "BNB Chain",
+    };
+    return networks[chainId] || `Unknown (${chainId})`;
+  };
+
+  // Connect to MetaMask (connects to any network)
+  const connectToMetaMask = useCallback(async () => {
+    if (!isMetaMaskInstalled()) {
+      setWallet({
+        ...initialState,
+        status: "error",
+        error: "MetaMask is not installed. Please install MetaMask to continue.",
+      });
+      return;
+    }
+
+    setWallet((prev) => ({ ...prev, status: "connecting", error: null }));
+
+    try {
+      // Request accounts first (connect to whatever network user is on)
+      const accounts = await window.ethereum!.request<string[]>({
+        method: "eth_requestAccounts",
+      });
+
+      if (!accounts || accounts.length === 0) {
+        throw new Error("No accounts found");
+      }
+
+      const address = accounts[0];
+      const chainId = await window.ethereum!.request<string>({ method: "eth_chainId" });
+      const isSepolia = chainId === SEPOLIA_CHAIN_ID;
+      const balance = await getBalance(address);
+      const networkName = getNetworkName(chainId);
+
+      setWallet({
+        status: "connected",
+        address,
+        balance,
+        chainId,
+        networkName,
+        error: null,
+      });
+      setIsWrongNetwork(!isSepolia);
+    } catch (error: unknown) {
+      let errorMessage = "Failed to connect to MetaMask";
+      
+      if (error instanceof Error) {
+        // User rejected the connection
+        if (error.message.includes("User rejected") || (error as { code?: number }).code === 4001) {
+          errorMessage = "Connection rejected. Please approve the connection request.";
+        } else {
+          errorMessage = error.message;
+        }
+      }
+
+      setWallet({
+        ...initialState,
+        status: "error",
+        error: errorMessage,
+      });
+    }
+  }, [getBalance]);
+
+  // Prompt user to switch to Sepolia, if connected by some other network
+  const switchToSepolia = useCallback(async () => {
+    if (!isMetaMaskInstalled()) return;
+
+    try {
+      await window.ethereum!.request({
+        method: "wallet_switchEthereumChain",
+        params: [{ chainId: SEPOLIA_CHAIN_ID }],
+      });
+      setIsWrongNetwork(false);
+      await connectToMetaMask();
+    } catch (error: unknown) {
+      setWallet((prev) => ({
+        ...prev,
+        status: "error",
+        error: "Failed to switch to Sepolia",
+      }));
+    }
+  }, [connectToMetaMask]);
+
+  // Disconnect wallet (reset state)
+  const disconnect = useCallback(() => {
+    setWallet(initialState);
+    setIsWrongNetwork(false);
+  }, []);
+
+  // Listen for wallet changes
+  useEffect(() => {
+    if (!isMetaMaskInstalled()) return;
+
+    const handleAccountsChanged = async (accounts: string[]) => {
+      if (accounts.length === 0) {
+        setWallet(initialState);
+      } else if (wallet.status === "connected") {
+        const newAddress = accounts[0];
+        const balance = await getBalance(newAddress);
+        setWallet((prev) => ({
+          ...prev,
+          address: newAddress,
+          balance,
+        }));
+      }
+    };
+
+    const handleChainChanged = async (chainId: string) => {
+      const isSepolia = chainId === SEPOLIA_CHAIN_ID;
+      setIsWrongNetwork(!isSepolia);
+
+      // Keep connected but update network info
+      if (wallet.address) {
+        const balance = await getBalance(wallet.address);
+        const networks: Record<string, string> = {
+          "0x1": "Ethereum Mainnet",
+          "0xaa36a7": "Sepolia",
+          "0x89": "Polygon",
+          "0xa4b1": "Arbitrum",
+          "0x2105": "Base",
+          "0xa": "Optimism",
+          "0x38": "BNB Chain",
+        };
+        const networkName = networks[chainId] || `Unknown (${chainId})`;
+        
+        setWallet((prev) => ({
+          ...prev,
+          chainId,
+          networkName,
+          balance,
+          status: "connected",
+          error: null,
+        }));
+      }
+    };
+
+    window.ethereum!.on("accountsChanged", handleAccountsChanged);
+    window.ethereum!.on("chainChanged", handleChainChanged);
+
+    checkNetwork();
+
+    return () => {
+      window.ethereum!.removeListener("accountsChanged", handleAccountsChanged);
+      window.ethereum!.removeListener("chainChanged", handleChainChanged);
+    };
+  }, [wallet.status, wallet.address, getBalance, checkNetwork]);
+
+  if (!isMounted) {
+    return (
+      <main className="flex items-center justify-center min-h-screen p-4">
+        <div className="w-full max-w-md">
+          <div className="bg-white dark:bg-gray-800 rounded-xl shadow-lg p-6 space-y-4">
+            <h1 className="text-2xl font-bold text-center text-gray-800 dark:text-white">
+              Wallet Connection
+            </h1>
+            <div className="flex justify-center py-8">
+              <svg
+                className="animate-spin h-8 w-8 text-blue-500"
+                xmlns="http://www.w3.org/2000/svg"
+                fill="none"
+                viewBox="0 0 24 24"
+              >
+                <circle
+                  className="opacity-25"
+                  cx="12"
+                  cy="12"
+                  r="10"
+                  stroke="currentColor"
+                  strokeWidth="4"
+                />
+                <path
+                  className="opacity-75"
+                  fill="currentColor"
+                  d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
+                />
+              </svg>
+            </div>
+            <p className="text-gray-500 text-center text-sm">Loading...</p>
           </div>
-        </header>
-        <div className="max-w-[300px] w-full space-y-6 px-4">
-          <nav className="rounded-3xl border border-gray-200 p-6 dark:border-gray-700 space-y-4">
-            <p className="leading-6 text-gray-700 dark:text-gray-200 text-center">
-              What&apos;s next?
+        </div>
+      </main>
+    );
+  }
+
+  // Render wallet not installed (only after mount)
+  if (!hasMetaMask) {
+    return (
+      <main className="flex items-center justify-center min-h-screen p-4">
+        <div className="w-full max-w-md text-center">
+          <div className="bg-yellow-100 border border-yellow-400 text-yellow-800 px-4 py-3 rounded-lg">
+            <p className="font-bold text-lg mb-2">MetaMask Not Found</p>
+            <p className="text-sm">
+              Please install MetaMask to use this application.
             </p>
-            <ul>
-              {resources.map(({ href, text, icon }) => (
-                <li key={href}>
-                  <a
-                    className="group flex items-center gap-3 self-stretch p-3 leading-normal text-blue-700 hover:underline dark:text-blue-500"
-                    href={href}
-                    target="_blank"
-                    rel="noreferrer"
+            <a
+              href="https://metamask.io/download/"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-block mt-3 bg-yellow-500 hover:bg-yellow-600 text-white font-bold py-2 px-4 rounded transition-colors"
+            >
+              Install MetaMask
+            </a>
+          </div>
+        </div>
+      </main>
+    );
+  }
+
+  return (
+    <main className="flex items-center justify-center min-h-screen p-4">
+      <div className="w-full max-w-md">
+        <div className="bg-white dark:bg-gray-800 rounded-xl shadow-lg p-6 space-y-4">
+          <h1 className="text-2xl font-bold text-center text-gray-800 dark:text-white">
+            Wallet Connection
+          </h1>
+
+          {/* Error Message */}
+          {wallet.error && (
+            <div className="bg-red-100 border border-red-400 text-red-700 px-4 py-3 rounded-lg text-sm break-words">
+              {wallet.error}
+            </div>
+          )}
+
+          {/* Connected State */}
+          {wallet.status === "connected" && wallet.address && (
+            <div className="space-y-3">
+              {/* Wrong Network Warning - shown when connected but not on Sepolia */}
+              {isWrongNetwork ? (
+                <div className="bg-orange-100 border border-orange-400 text-orange-700 px-4 py-3 rounded-lg">
+                  <p className="font-bold">⚠️ Not on Sepolia</p>
+                  <p className="text-sm mb-2">
+                    You're connected to {wallet.networkName}. This app requires Sepolia.
+                  </p>
+                  <button
+                    onClick={switchToSepolia}
+                    className="bg-orange-500 hover:bg-orange-600 text-white font-bold py-2 px-4 rounded transition-colors text-sm"
                   >
-                    {icon}
-                    {text}
-                  </a>
-                </li>
-              ))}
-            </ul>
-          </nav>
+                    Switch to Sepolia
+                  </button>
+                </div>
+              ) : (
+                <div className="bg-green-100 border border-green-400 text-green-700 px-4 py-3 rounded-lg">
+                  <p className="font-bold">✓ Connected to Sepolia</p>
+                </div>
+              )}
+
+              <div className="bg-gray-100 dark:bg-gray-700 rounded-lg p-4 space-y-2">
+                <div className="flex justify-between items-center">
+                  <span className="text-gray-600 dark:text-gray-300 text-sm">
+                    Address:
+                  </span>
+                  <span className="font-mono text-sm text-gray-800 dark:text-white">
+                    {shortenAddress(wallet.address)}
+                  </span>
+                </div>
+
+                <div className="flex justify-between items-center">
+                  <span className="text-gray-600 dark:text-gray-300 text-sm">
+                    Network:
+                  </span>
+                  <span className={`font-semibold text-sm ${isWrongNetwork ? 'text-orange-600' : 'text-gray-800 dark:text-white'}`}>
+                    {wallet.networkName}
+                  </span>
+                </div>
+
+                {wallet.balance && (
+                  <div className="flex justify-between items-center">
+                    <span className="text-gray-600 dark:text-gray-300 text-sm">
+                      Balance:
+                    </span>
+                    <span className="font-semibold text-sm text-gray-800 dark:text-white">
+                      {parseFloat(wallet.balance).toFixed(4)} ETH
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              <button
+                onClick={disconnect}
+                className="w-full bg-red-500 hover:bg-red-600 text-white font-bold py-3 px-4 rounded-lg transition-colors"
+              >
+                Disconnect
+              </button>
+            </div>
+          )}
+
+          {/* Not Connected / Connecting State */}
+          {wallet.status !== "connected" && (
+            <div className="space-y-3">
+              {wallet.status === "not-connected" && !wallet.error && (
+                <p className="text-gray-600 dark:text-gray-300 text-center text-sm">
+                  Connect your wallet to get started
+                </p>
+              )}
+
+              <button
+                onClick={connectToMetaMask}
+                disabled={wallet.status === "connecting"}
+                className={`w-full font-bold py-3 px-4 rounded-lg transition-colors ${
+                  wallet.status === "connecting"
+                    ? "bg-gray-400 cursor-not-allowed"
+                    : "bg-blue-500 hover:bg-blue-600"
+                } text-white`}
+              >
+                {wallet.status === "connecting" ? (
+                  <span className="flex items-center justify-center gap-2">
+                    <svg
+                      className="animate-spin h-5 w-5"
+                      xmlns="http://www.w3.org/2000/svg"
+                      fill="none"
+                      viewBox="0 0 24 24"
+                    >
+                      <circle
+                        className="opacity-25"
+                        cx="12"
+                        cy="12"
+                        r="10"
+                        stroke="currentColor"
+                        strokeWidth="4"
+                      />
+                      <path
+                        className="opacity-75"
+                        fill="currentColor"
+                        d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
+                      />
+                    </svg>
+                    Connecting...
+                  </span>
+                ) : wallet.error ? (
+                  "Try Again"
+                ) : (
+                  "Connect Wallet"
+                )}
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Status indicator */}
+        <div className="mt-4 text-center">
+          <span
+            className={`inline-flex items-center gap-2 text-sm ${
+              wallet.status === "connected"
+                ? "text-green-600"
+                : wallet.status === "connecting"
+                ? "text-yellow-600"
+                : wallet.status === "error"
+                ? "text-red-600"
+                : "text-gray-500"
+            }`}
+          >
+            <span
+              className={`w-2 h-2 rounded-full ${
+                wallet.status === "connected"
+                  ? "bg-green-500"
+                  : wallet.status === "connecting"
+                  ? "bg-yellow-500 animate-pulse"
+                  : wallet.status === "error"
+                  ? "bg-red-500"
+                  : "bg-gray-400"
+              }`}
+            />
+            {wallet.status === "connected"
+              ? "Connected"
+              : wallet.status === "connecting"
+              ? "Connecting..."
+              : wallet.status === "error"
+              ? "Error"
+              : "Not Connected"}
+          </span>
         </div>
       </div>
     </main>
   );
-}
+};
 
-const resources = [
-  {
-    href: "https://reactrouter.com/docs",
-    text: "React Router Docs",
-    icon: (
-      <svg
-        xmlns="http://www.w3.org/2000/svg"
-        width="24"
-        height="20"
-        viewBox="0 0 20 20"
-        fill="none"
-        className="stroke-gray-600 group-hover:stroke-current dark:stroke-gray-300"
-      >
-        <path
-          d="M9.99981 10.0751V9.99992M17.4688 17.4688C15.889 19.0485 11.2645 16.9853 7.13958 12.8604C3.01467 8.73546 0.951405 4.11091 2.53116 2.53116C4.11091 0.951405 8.73546 3.01467 12.8604 7.13958C16.9853 11.2645 19.0485 15.889 17.4688 17.4688ZM2.53132 17.4688C0.951566 15.8891 3.01483 11.2645 7.13974 7.13963C11.2647 3.01471 15.8892 0.951453 17.469 2.53121C19.0487 4.11096 16.9854 8.73551 12.8605 12.8604C8.73562 16.9853 4.11107 19.0486 2.53132 17.4688Z"
-          strokeWidth="1.5"
-          strokeLinecap="round"
-        />
-      </svg>
-    ),
-  },
-  {
-    href: "https://rmx.as/discord",
-    text: "Join Discord",
-    icon: (
-      <svg
-        xmlns="http://www.w3.org/2000/svg"
-        width="24"
-        height="20"
-        viewBox="0 0 24 20"
-        fill="none"
-        className="stroke-gray-600 group-hover:stroke-current dark:stroke-gray-300"
-      >
-        <path
-          d="M15.0686 1.25995L14.5477 1.17423L14.2913 1.63578C14.1754 1.84439 14.0545 2.08275 13.9422 2.31963C12.6461 2.16488 11.3406 2.16505 10.0445 2.32014C9.92822 2.08178 9.80478 1.84975 9.67412 1.62413L9.41449 1.17584L8.90333 1.25995C7.33547 1.51794 5.80717 1.99419 4.37748 2.66939L4.19 2.75793L4.07461 2.93019C1.23864 7.16437 0.46302 11.3053 0.838165 15.3924L0.868838 15.7266L1.13844 15.9264C2.81818 17.1714 4.68053 18.1233 6.68582 18.719L7.18892 18.8684L7.50166 18.4469C7.96179 17.8268 8.36504 17.1824 8.709 16.4944L8.71099 16.4904C10.8645 17.0471 13.128 17.0485 15.2821 16.4947C15.6261 17.1826 16.0293 17.8269 16.4892 18.4469L16.805 18.8725L17.3116 18.717C19.3056 18.105 21.1876 17.1751 22.8559 15.9238L23.1224 15.724L23.1528 15.3923C23.5873 10.6524 22.3579 6.53306 19.8947 2.90714L19.7759 2.73227L19.5833 2.64518C18.1437 1.99439 16.6386 1.51826 15.0686 1.25995ZM16.6074 10.7755L16.6074 10.7756C16.5934 11.6409 16.0212 12.1444 15.4783 12.1444C14.9297 12.1444 14.3493 11.6173 14.3493 10.7877C14.3493 9.94885 14.9378 9.41192 15.4783 9.41192C16.0471 9.41192 16.6209 9.93851 16.6074 10.7755ZM8.49373 12.1444C7.94513 12.1444 7.36471 11.6173 7.36471 10.7877C7.36471 9.94885 7.95323 9.41192 8.49373 9.41192C9.06038 9.41192 9.63892 9.93712 9.6417 10.7815C9.62517 11.6239 9.05462 12.1444 8.49373 12.1444Z"
-          strokeWidth="1.5"
-        />
-      </svg>
-    ),
-  },
-];
+export default Welcome;
